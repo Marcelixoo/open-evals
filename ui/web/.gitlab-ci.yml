@@ -1,0 +1,173 @@
+workflow:
+  rules:
+    - if: '$PIPELINE_SOURCE == "merge_request_event"'
+      when: always
+    - if: '$PIPELINE_SOURCE == "pipeline"'
+      when: always
+    - if: '$COMMIT_REF_NAME == "main"'
+      when: always
+    - if: '$COMMIT_TAG'
+      when: always
+    - when: never  # prevent other pipelines from running
+
+stages:
+  - debug
+  - lint
+  - test
+  - build
+  - preview
+  - deploy
+
+variables:
+  ARTIFACT_REPO: "europe-docker.pkg.dev/momox-ml-build/eu.gcr.io"
+  APP_NAME: momox-ai-studio
+  RELEASE_TAG: $COMMIT_TAG
+  PREVIEW_TAG: $COMMIT_REF_SLUG
+  WORKING_DIR: ui/web
+  NAMESPACE: fashion
+  APP_HOST: "attribute-predictions.ml.int.momox.biz"
+
+cache:
+  key: $COMMIT_REF_SLUG
+  paths:
+    - .yarn/cache
+    - .yarn/unplugged
+
+debug:
+  stage: debug
+  script:
+    - echo "Printing all environment variables available for a job"
+    - printenv | sort
+  rules:
+    - if: '$PIPELINE_SOURCE != "schedule"'
+      when: always
+
+.cleanup-preview: &cleanup-preview
+  - kubectl -n $NAMESPACE delete ingress ${APP_NAME}-preview-${PREVIEW_TAG} || true
+  - kubectl -n $NAMESPACE delete service ${APP_NAME}-preview-${PREVIEW_TAG} || true
+  - kubectl -n $NAMESPACE delete deploy ${APP_NAME}-preview-${PREVIEW_TAG} || true
+
+.build-job:
+  stage: build
+  image:
+    name: gcr.io/kaniko-project/executor:v1.22.0-debug
+  tags:
+    - k8s
+  resource_group: build-group
+  interruptible: true
+
+.default-job:
+  image: node:20.19.2
+  variables:
+    GIT_STRATEGY: fetch
+  before_script:
+    - cd $WORKING_DIR
+    - yarn install --frozen-lockfile --inline-builds
+
+.deploy: &deploy
+  image: gcr.io/google.com/cloudsdktool/cloud-sdk:latest
+  variables:
+    GKE_CLUSTER: $GKE_PROD_CLUSTER
+    GKE_REGION: $GKE_PROD_REGION
+    GKE_PROJECT: $GKE_PROD_PROJECT
+  before_script:
+    - apt update
+    - apt install -y gettext-base kubectl
+    - export USE_GKE_GCLOUD_AUTH_PLUGIN=True
+    - gcloud container clusters get-credentials $GKE_CLUSTER --region $GKE_REGION --project $GKE_PROJECT
+
+lint:
+  extends: .default-job
+  stage: lint
+  script:
+    - yarn lint
+  rules:
+    - if: '$PIPELINE_SOURCE == "merge_request_event"'
+      when: always
+    - if: '$COMMIT_REF_NAME == "main"'
+      when: never
+
+test:
+  extends: .default-job
+  stage: test
+  script:
+    - yarn test
+  rules:
+    - if: '$PIPELINE_SOURCE == "merge_request_event"'
+      when: always
+    - if: '$COMMIT_REF_NAME == "main"'
+      when: never
+
+build:
+  extends: .build-job
+  dependencies:
+    - lint
+    - test
+  rules:
+    - if: '$PIPELINE_SOURCE == "merge_request_event"'
+      variables:
+        VITE_BASE_PATH: "/$APP_NAME/previews/$PREVIEW_TAG"
+        DESTINATION: $ARTIFACT_REPO/$APP_NAME:$PREVIEW_TAG
+    - if: '$COMMIT_TAG'
+      variables:
+        VITE_BASE_PATH: "/$APP_NAME"
+        DESTINATION: $ARTIFACT_REPO/$APP_NAME:$RELEASE_TAG
+  script: |
+    echo "Building $APP_NAME image"
+    printenv | sort
+    /kaniko/executor --context $WORKING_DIR \
+      --dockerfile "$WORKING_DIR/ops/Dockerfile" \
+      --destination $DESTINATION \
+      --build-arg VITE_BASE_PATH=$VITE_BASE_PATH \
+      --build-arg VITE_SUPABASE_URL=$VITE_SUPABASE_URL \
+      --build-arg VITE_SUPABASE_ANON_KEY=$VITE_SUPABASE_ANON_KEY \
+      --snapshot-mode=redo
+
+deploy_preview:
+  <<: *deploy
+  stage: preview
+  dependencies:
+    - build
+  rules:
+    - if: '$PIPELINE_SOURCE == "merge_request_event"'
+      when: always
+  environment:
+    name: review/$PREVIEW_TAG
+    url: "https://$APP_HOST/$APP_NAME/previews/$PREVIEW_TAG"
+    on_stop: stop_preview
+  script:
+    - *cleanup-preview
+    - echo "Deploying preview ${PREVIEW_TAG}"
+    - envsubst < $WORKING_DIR/ops/k8s/deployment.preview.yml | kubectl apply -f -
+    - kubectl -n $NAMESPACE rollout status deployment/$APP_NAME-preview-$PREVIEW_TAG || true
+
+stop_preview:
+  <<: *deploy
+  stage: preview
+  environment:
+    name: review/$PREVIEW_TAG
+    action: stop
+  allow_failure: true
+  rules:
+    - if: '$PIPELINE_SOURCE == "merge_request_event"'
+      when: manual
+    - if: '$COMMIT_REF_NAME == "main"'
+      when: on_success
+  script:
+    - *cleanup-preview
+
+deploy_production:
+  <<: *deploy
+  stage: deploy
+  dependencies:
+    - build
+  environment:
+    name: production
+    url: "https://$APP_HOST/$APP_NAME"
+  rules:
+    - if: '$COMMIT_TAG'
+      when: always
+  script:
+    - echo "Deploying release $RELEASE_TAG"
+    - envsubst < $WORKING_DIR/ops/k8s/deployment.yml | kubectl apply -f -
+    - kubectl -n $NAMESPACE rollout status deployment/$APP_NAME || true

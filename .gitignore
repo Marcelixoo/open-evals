@@ -1,0 +1,41 @@
+.vscode
+./model/
+*.bv
+build
+
+**/component_metadata/
+
+# misc
+.DS_Store
+tmp/
+
+# cache and generics
+**.egg-info
+*.egg
+eggs
+*.pyc
+.cache/
+.pytest_cache/
+
+# environment setup
+envs
+.env$
+.env.*
+.venv
+.env
+.idea/
+
+# https://github.com/github/gitignore/blob/master/Python.gitignore
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# PEP 582; used by e.g. github.com/David-OConnor/pyflow
+__pypackages__/
+
+# mypy
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.env

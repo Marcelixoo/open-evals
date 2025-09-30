@@ -1,0 +1,119 @@
+image: python:3.11
+
+stages:
+  - pre-build
+  - trigger-pipelines
+
+variables:
+  PIPELINES_REPO: https://europe-west4-kfp.pkg.dev/momox-ml-build/ai-pipelines
+  ARTIFACT_REPO: europe-docker.pkg.dev/momox-ml-build/eu.gcr.io/fashion-care-label
+  BASE_IMAGE_TAG: $CI_COMMIT_BRANCH
+
+build_base:
+  stage: pre-build
+  tags:
+    - k8s
+  resource_group: build-group
+  interruptible: true
+  image:
+    name: gcr.io/kaniko-project/executor:v1.22.0-debug
+  script:
+    - |
+     /kaniko/executor --context $CI_PROJECT_DIR \
+      --dockerfile Dockerfile \
+      --destination $ARTIFACT_REPO/base-image:$BASE_IMAGE_TAG \
+      --snapshot-mode=time \
+      --use-new-run
+  rules:
+     # If it's a merge request pipeline, do not run this job.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: never
+    # Automatically run on main branch
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: always
+    # On other branches, manual and non-blocking
+    - when: manual
+      allow_failure: true
+
+trigger-inference-pipeline:
+  stage: trigger-pipelines
+  variables:
+    PIPELINE_NAME: inference
+  when: manual
+  trigger:
+    include: pipelines/inference/.gitlab-ci.yml
+    strategy: depend
+    forward:
+      yaml_variables: true
+
+trigger-ui-pipeline:
+  stage: trigger-pipelines
+  rules:
+    - changes:
+        - ui/web/**/*
+      when: always
+    - when: manual
+      allow_failure: true
+  variables:
+    PIPELINE_NAME: ui
+    COMMIT_REF_NAME: $CI_COMMIT_REF_NAME
+    COMMIT_BRANCH: $CI_COMMIT_BRANCH
+    COMMIT_TAG: $CI_COMMIT_TAG
+    PIPELINE_SOURCE: $CI_PIPELINE_SOURCE
+    COMMIT_REF_SLUG: $CI_COMMIT_REF_SLUG
+  trigger:
+    include: ui/web/.gitlab-ci.yml
+    strategy: depend
+    forward:
+      yaml_variables: true
+
+debug_job:
+  stage: trigger-pipelines
+  image: python:3.11
+  script:
+    - echo "Printing all environment variables available for a job"
+    - printenv | sort
+    - pwd
+    - ls -la
+
+upload-reports-to-supabase:
+  stage: trigger-pipelines
+  image:
+    name: python:3.11
+  variables:
+    SUPABASE_URL: $VITE_SUPABASE_URL
+    SUPABASE_KEY: $VITE_SUPABASE_ANON_KEY
+    PYTHONPATH: "$CI_PROJECT_DIR"
+  before_script:
+    - echo "Setting up environment variables"
+    - export SUPABASE_URL=${SUPABASE_URL}
+    - export SUPABASE_SERVICE_KEY=${SUPABASE_KEY}
+    - cd scripts/upload_reports_to_supabase/
+    - echo "Installing dependencies"
+    - python -m venv venv
+    - source venv/bin/activate
+    - pip install --upgrade pip
+    - pip install --no-cache-dir -r requirements.txt
+    - echo "Dependencies installed"
+  script:
+    - echo "Running the upload script"
+    - python main.py --gcs_uri $REPORT_BUCKET_URI --report_filename $REPORT_NAME
+  dependencies:
+    - build_base
+  rules:
+    - if: '$REPORT_NAME'
+      when: always
+    - when: manual
+      allow_failure: true
+
+
+trigger-serving-pipeline:
+    stage: trigger-pipelines
+    variables:
+      PIPELINE_NAME: serving
+    when: manual
+    trigger:
+      include: serving/.gitlab-ci.yml
+      strategy: depend
+      forward:
+        yaml_variables: true
